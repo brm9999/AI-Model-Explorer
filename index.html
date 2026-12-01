@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Model Explorer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#f2f4f1;--card:#fff;--ink:#16211d;--mute:#5d6b65;--line:#d9dfdb;--acc:#0b6e4f;--accbg:#e1f1ea}
+@media (prefers-color-scheme:dark){:root{--bg:#101613;--card:#18201c;--ink:#e8efeb;--mute:#93a39b;--line:#2a352f;--acc:#4fc79a;--accbg:#1b2d26}}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 "Instrument Sans",system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:760px;margin:0 auto;padding:20px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}
+.sub{color:var(--mute);margin:0 0 16px}
+.pick{display:grid;gap:10px;grid-template-columns:1fr 1fr}
+@media (max-width:520px){.pick{grid-template-columns:1fr}}
+select{width:100%;padding:12px;font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px}
+select:focus-visible,button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+#status{min-height:1.5em;color:var(--mute);margin:10px 0}
+#status.err{color:#c0392b}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:14px 16px;margin-top:12px}
+h2{font-size:1rem;margin:0 0 8px}
+h3{font-size:1.3rem;margin:0}
+.id{color:var(--mute);font-size:.85rem;word-break:break-all}
+dl{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:10px 0 0}
+dt{color:var(--mute)}dd{margin:0;font-weight:600}
+ul{margin:0;padding:0;list-style:none}
+li{padding:6px 0;border-top:1px solid var(--line)}
+li:first-child{border-top:0}
+li button{all:unset;cursor:pointer;color:var(--acc);font-weight:600}
+.tag{display:inline-block;background:var(--accbg);color:var(--acc);border-radius:99px;padding:2px 10px;margin:0 6px 6px 0;font-size:.85rem}
+.src{color:var(--mute);font-size:.8rem;margin-top:8px}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<main>
+  <h1>AI Model Explorer</h1>
+  <p class="sub">Pick a vendor, then a model. Every selection calls live APIs from your browser.</p>
+
+  <div class="pick">
+    <select id="vendor" aria-label="Vendor" disabled><option>Loading vendors…</option></select>
+    <select id="model" aria-label="Model" disabled><option>Choose a vendor first</option></select>
+  </div>
+  <div id="status" role="status"></div>
+
+  <div id="out" hidden>
+    <section>
+      <h3 id="name"></h3>
+      <div class="id" id="mid"></div>
+      <dl id="facts"></dl>
+    </section>
+    <section><h2>Summary</h2><p id="desc"></p><div class="src">Source: OpenRouter models API</div></section>
+    <section><h2>Latest versions from this vendor</h2><ul id="latest"></ul></section>
+    <section><h2>Hosted by</h2><div id="hosts">Loading…</div><div class="src">Source: OpenRouter endpoints API</div></section>
+    <section><h2>About the vendor</h2><p id="about">Loading…</p><div class="src">Source: Wikipedia REST API</div></section>
+  </div>
+</main>
+
+<script>
+const OPENROUTER = "https://openrouter.ai/api/v1";
+const WIKI = "https://en.wikipedia.org/api/rest_v1/page/summary/";
+
+// Vendor slug (OpenRouter id prefix) -> Wikipedia page title
+const WIKI_TITLES = {
+  "openai":"OpenAI","anthropic":"Anthropic","google":"Google DeepMind",
+  "meta-llama":"Meta AI","mistralai":"Mistral AI","deepseek":"DeepSeek",
+  "x-ai":"XAI (company)","qwen":"Qwen","cohere":"Cohere","microsoft":"Microsoft Research",
+  "nvidia":"Nvidia","amazon":"Amazon Web Services","perplexity":"Perplexity AI",
+  "ai21":"AI21 Labs","moonshotai":"Moonshot AI","z-ai":"Zhipu AI"
+};
+
+const vendorSelect = document.getElementById("vendor");
+const modelSelect = document.getElementById("model");
+const statusBox = document.getElementById("status");
+const out = document.getElementById("out");
+
+let allModels = [];
+const cache = new Map();   // url -> parsed JSON, so repeat picks skip the network
+let controller = null;     // cancels stale requests when the user changes selection fast
+
+async function getJson(url, signal) {
+  if (cache.has(url)) return cache.get(url);
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error("HTTP " + res.status + " from " + new URL(url).host);
+  const data = await res.json();
+  cache.set(url, data);
+  return data;
+}
+
+function setStatus(text, isError) {
+  statusBox.textContent = text;
+  statusBox.className = isError ? "err" : "";
+}
+
+function vendorOf(model) { return model.id.split("/")[0]; }
+
+function perMillion(price) {
+  const value = parseFloat(price) * 1e6;
+  return isNaN(value) ? "n/a" : value === 0 ? "Free" : "$" + value.toFixed(2);
+}
+
+// Call 1 (page load): fetch every model once, then build the vendor dropdown
+async function loadCatalog() {
+  try {
+    setStatus("Loading model catalog…");
+    const data = await getJson(OPENROUTER + "/models");
+    allModels = data.data.filter(m => !m.id.includes(":"));   // skip ":free" duplicates
+    const counts = {};
+    allModels.forEach(m => counts[vendorOf(m)] = (counts[vendorOf(m)] || 0) + 1);
+    const vendors = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+
+    vendorSelect.innerHTML = '<option value="">Select a vendor</option>';
+    vendors.forEach(v => vendorSelect.add(new Option(v + " (" + counts[v] + ")", v)));
+    vendorSelect.disabled = false;
+    setStatus("");
+  } catch (err) {
+    setStatus("Could not load the catalog: " + err.message + ". Check your connection and reload.", true);
+  }
+}
+
+function newestFirst(list) { return list.slice().sort((a, b) => b.created - a.created); }
+
+vendorSelect.addEventListener("change", () => {
+  const vendor = vendorSelect.value;
+  modelSelect.innerHTML = '<option value="">Select a model</option>';
+  out.hidden = true;
+  if (!vendor) { modelSelect.disabled = true; return; }
+  newestFirst(allModels.filter(m => vendorOf(m) === vendor))
+    .forEach(m => modelSelect.add(new Option(m.name, m.id)));
+  modelSelect.disabled = false;
+});
+
+modelSelect.addEventListener("change", () => {
+  if (modelSelect.value) showModel(modelSelect.value);
+});
+
+// Calls 2 and 3 (on every selection): provider endpoints + vendor summary
+async function showModel(modelId) {
+  if (controller) controller.abort();
+  controller = new AbortController();
+  const signal = controller.signal;
+
+  const model = allModels.find(m => m.id === modelId);
+  const vendor = vendorOf(model);
+  renderBasics(model, vendor);
+  out.hidden = false;
+  document.getElementById("hosts").textContent = "Loading…";
+  document.getElementById("about").textContent = "Loading…";
+
+  const [endpoints, wiki] = await Promise.allSettled([
+    getJson(OPENROUTER + "/models/" + model.id + "/endpoints", signal),
+    getJson(WIKI + encodeURIComponent(WIKI_TITLES[vendor] || vendor), signal)
+  ]);
+  if (signal.aborted) return;   // user already picked something else
+
+  renderHosts(endpoints);
+  renderAbout(wiki, vendor);
+}
+
+function renderBasics(model, vendor) {
+  document.getElementById("name").textContent = model.name;
+  document.getElementById("mid").textContent = model.id;
+  document.getElementById("desc").textContent =
+    (model.description || "No description provided.").slice(0, 600);
+
+  const facts = [
+    ["Released", new Date(model.created * 1000).toLocaleDateString()],
+    ["Context window", (model.context_length || 0).toLocaleString() + " tokens"],
+    ["Input price", perMillion(model.pricing.prompt) + " / 1M tokens"],
+    ["Output price", perMillion(model.pricing.completion) + " / 1M tokens"],
+    ["Accepts", (model.architecture.input_modalities || []).join(", ")],
+    ["Produces", (model.architecture.output_modalities || []).join(", ")]
+  ];
+  const list = document.getElementById("facts");
+  list.textContent = "";
+  facts.forEach(([label, value]) => {
+    const dt = document.createElement("dt"); dt.textContent = label;
+    const dd = document.createElement("dd"); dd.textContent = value;
+    list.append(dt, dd);
+  });
+
+  const latest = document.getElementById("latest");
+  latest.textContent = "";
+  newestFirst(allModels.filter(m => vendorOf(m) === vendor)).slice(0, 5).forEach(m => {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.textContent = m.name;
+    button.onclick = () => { modelSelect.value = m.id; showModel(m.id); };
+    item.append(button, " · " + new Date(m.created * 1000).toLocaleDateString());
+    latest.append(item);
+  });
+}
+
+function renderHosts(result) {
+  const box = document.getElementById("hosts");
+  box.textContent = "";
+  if (result.status === "rejected") { box.textContent = "Provider list unavailable: " + result.reason.message; return; }
+  const endpoints = result.value.data.endpoints || [];
+  if (!endpoints.length) { box.textContent = "No providers listed."; return; }
+  endpoints.forEach(e => {
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.textContent = e.provider_name + (e.quantization && e.quantization !== "unknown" ? " (" + e.quantization + ")" : "");
+    box.append(tag);
+  });
+}
+
+function renderAbout(result, vendor) {
+  const box = document.getElementById("about");
+  box.textContent = result.status === "fulfilled"
+    ? result.value.extract
+    : "No Wikipedia summary found for " + vendor + ".";
+}
+
+loadCatalog();
+</script>
+</body>
+</html>
